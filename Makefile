@@ -2,6 +2,12 @@ EXE=build/esp/EFI/BOOT/BOOTX64.EFI
 
 all: ${EXE}
 
+clean:
+	rm *.o
+	rm *.obj
+	rm build/*.o
+	rm build/*.obj
+
 build/efi_boot.o: efi_boot.c
 	clang -target x86_64-unknown-windows \
 		-ffreestanding \
@@ -11,12 +17,20 @@ build/efi_boot.o: efi_boot.c
 		-mno-red-zone \
 		-c efi_boot.c -o build/efi_boot.o
 
-${EXE}: build/efi_boot.o
+build/FlatKernel.obj: efi_boot.odin
+	odin build . \
+		-target:freestanding_amd64_win64 \
+		-build-mode:obj \
+		-disable-red-zone \
+		-use-single-module
+	mv *.obj build/
+
+${EXE}: build/FlatKernel.obj
 	lld-link -subsystem:efi_application \
 		-nodefaultlib \
 		-dll \
 		-entry:efi_main \
-		build/efi_boot.o -out:build/esp/EFI/BOOT/BOOTX64.EFI
+		build/*.obj -out:build/esp/EFI/BOOT/BOOTX64.EFI
 
 efi_test:
 	qemu-system-x86_64 \
