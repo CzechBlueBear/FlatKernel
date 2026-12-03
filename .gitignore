@@ -1,3 +1,4 @@
 *.o
 kernel
-
+build/esp/EFI/BOOT/*.EFI
+build/esp/EFI/BOOT/*.lib
