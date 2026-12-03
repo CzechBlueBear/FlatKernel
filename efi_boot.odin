@@ -1,40 +1,47 @@
 package efi_boot
 
-EFI_HANDLE :: distinct rawptr
-EFI_STATUS :: distinct u64
+// symbol that indicates that floating point math is in use (Odin always uses SSE so this is always true)
+@(export, link_name="_fltused")
+_fltused: i32 = 1
 
-SimpleTextOutputProtocol :: struct {
+Handle :: distinct rawptr
+Status :: distinct u64
+
+Simple_Text_Output_Protocol :: struct {
 	Reset: proc () -> rawptr,
-	OutputString: proc (this: ^SimpleTextOutputProtocol, str: cstring16),
+	OutputString: proc (this: ^Simple_Text_Output_Protocol, str: cstring16),
 }
 
-EFI_SYSTEM_TABLE :: struct {
+System_Table :: struct {
 	Header: [24]u8,			// EFI_TABLE_HEADER
 	FirmwareVendor: ^u16,
 	FirmwareRevision: u32,
-	ConsoleInHandle: EFI_HANDLE,
+	ConsoleInHandle: Handle,
 	ConIn: rawptr,
-	ConsoleOutHandle: EFI_HANDLE,
-	ConOut: ^SimpleTextOutputProtocol
+	ConsoleOutHandle: Handle,
+	ConOut: ^Simple_Text_Output_Protocol
 }
 
+/*
+ Executes the HLT instruction (pauses the processor until an interrupt comes).
+ */
 do_hlt :: asm () -> ! {
 	hlt
 }
 
-halt_cpu :: proc () {
+/*
+ Halts the machine and waits for reboot.
+ */
+halt_cpu :: proc () -> ! {
 	for {
 		do_hlt()
 	}
 }
 
-@export efi_main :: proc (ImageHandle: EFI_HANDLE, SystemTable: EFI_SYSTEM_TABLE) {
-    SystemTable.ConOut->OutputString(
+@export efi_main :: proc (image_handle: Handle, system_table: ^System_Table) {
+    system_table.ConOut->OutputString(
         "Hello from UEFI!\r\n"
     )
 
     halt_cpu()
 }
-
-@(export, link_name="_fltused")
-_fltused: i32 = 1
