@@ -3,10 +3,10 @@ EXE=build/esp/EFI/BOOT/BOOTX64.EFI
 all: ${EXE}
 
 clean:
-	rm *.o
-	rm *.obj
-	rm build/*.o
-	rm build/*.obj
+	@rm *.o
+	@rm *.obj
+	@rm build/*.o
+	@rm build/*.obj
 
 build/efi_boot.o: efi_boot.c
 	clang -target x86_64-unknown-windows \
@@ -17,7 +17,7 @@ build/efi_boot.o: efi_boot.c
 		-mno-red-zone \
 		-c efi_boot.c -o build/efi_boot.o
 
-build/FlatKernel.obj: efi_boot.odin
+build/FlatKernel.obj: efi_boot.odin crt_shims.odin
 	odin build . \
 		-target:freestanding_amd64_win64 \
 		-build-mode:obj \

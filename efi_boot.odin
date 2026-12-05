@@ -1,14 +1,50 @@
 package efi_boot
 
-// check if we agree with environment about sizes of basic stuff
-//assert(size_of(rawptr) == size_of(u64))
+import "core:fmt"
+import "core:unicode/utf16"
 
 // symbol that indicates that floating point math is in use (Odin always uses SSE so this is always true)
 @(export, link_name="_fltused")
 _fltused: i32 = 1
 
 Handle :: distinct rawptr
-Status :: distinct u64
+
+Status :: enum u64 {
+	Success = 0,
+	Load_Error = 1,
+	Invalid_Parameter = 2,
+	Unsupported = 3,
+	Bad_Buffer_Size = 4,
+	Buffer_Too_Small = 5,
+	Not_Ready = 6,
+	Device_Error = 7,
+	Write_Protected = 8,
+	Out_Of_Resources = 9,
+	Volume_Corrupted = 10,
+	Volume_Full = 11,
+	No_Media = 12,
+	Media_Changed = 13,
+	Not_Found = 14,
+	Access_Denied = 15,
+	No_Response = 16,
+	No_Mapping = 17,
+	Timeout = 18,
+	Not_Started = 19,
+	Already_Started = 20,
+	Aborted = 21,
+	ICMP_Error = 22,
+	TFTP_Error = 23,
+	Protocol_Error = 24,
+	Incompatible_Version = 25,
+	Security_Violation = 26,
+	CRC_Error = 27,
+	End_Of_Media = 28,
+	End_Of_File = 31,	// !
+	Invalid_Language = 32,
+	Compromised_Data = 33,
+	IP_Address_Conflict = 34,
+	HTTP_Error = 35,
+}
 
 //foreign ExitBootServices: proc (image_handle: Handle, map_key: uint) -> Status ---
 
@@ -19,6 +55,10 @@ Simple_Text_Output_Protocol :: struct {
 
 SYSTEM_TABLE_SIGNATURE :: 0x5453595320494249
 
+/*
+ Header at the start of every UEFI table.
+ May contain additional fields. Always check the header size.
+ */
 Table_Header :: struct {
 	Signature: u64,			// SYSTEM_TABLE_SIGNATURE
 	Revision: u32,
@@ -42,7 +82,7 @@ System_Table :: struct {
 	StandardErrorHandle:     Handle,
 	StdErr:                  ^Simple_Text_Output_Protocol,
 	RuntimeServices:         rawptr,
-	BootServices:            ^Boot_Services,
+	boot_services:           ^Boot_Services,
 	NumberOfTableEntries:    uint,
 	ConfigurationTable:      rawptr,
 }
@@ -79,17 +119,29 @@ Memory_Type :: enum {
     Unaccepted_Memory_Type,
 }
 
-Boot_Services :: struct {
-	Hdr: Table_Header,
-	RaiseTPL: proc (new_tpl: TPL) -> TPL,
-	RestoreTPL: proc (old_tpl: TPL),
-	AllocatePages: proc (ty: Allocate_Type, mt: Memory_Type, count: uint, memory: ^rawptr) -> Status,
+/*
+ Describes a memory region, as returned by GetMemoryMap().
+ The size of this structure can change; always use the size returned by GetMemoryMap().
+ */
+Memory_Descriptor :: struct {
+	type: 				Memory_Type,
+	_: 					u32,
+	physical_start: 	u64,
+	virtual_start: 		u64,
+	number_of_pages: 	u64,
+	attribute: 			u64,
+}
 
-    // EFI_ALLOCATE_PAGES              AllocatePages;
-    // EFI_FREE_PAGES                  FreePages;
-    // EFI_GET_MEMORY_MAP              GetMemoryMap;
-    // EFI_ALLOCATE_POOL               AllocatePool;
-    // EFI_FREE_POOL                   FreePool;
+Boot_Services :: struct {
+	hdr: Table_Header,
+	raise_tpl:      proc (new_tpl: TPL) -> TPL,
+	restore_tpl:    proc (old_tpl: TPL),
+	allocate_pages: proc (ty: Allocate_Type, mt: Memory_Type, page_count: uint, memory: ^rawptr) -> Status,
+	free_pages:     proc (memory: rawptr, page_count: uint) -> Status,
+	get_memory_map: proc (map_buffer_byte_size: ^u32, map_buffer: ^Memory_Descriptor, key: ^u32, descriptor_size: ^u32, descriptor_version: ^u32) -> Status,
+	allocate_pool:  proc (type: Memory_Type, size: u32, memory: ^rawptr) -> Status,
+	free_pool:      proc (memory: rawptr) -> Status,
+
     // EFI_CREATE_EVENT                CreateEvent;
     // EFI_SET_TIMER                   SetTimer;
     // EFI_WAIT_FOR_EVENT              WaitForEvent;
@@ -148,6 +200,12 @@ halt_cpu :: proc () -> ! {
 ST: ^System_Table
 BS: ^Boot_Services
 
+MEMORY_MAP_BUFFER_SIZE :: 16384
+memory_map_buffer: [MEMORY_MAP_BUFFER_SIZE]u8
+PRINTF_BUFFER_SIZE :: 256
+printf_buffer: [PRINTF_BUFFER_SIZE]u8
+printf_u16_buffer: [PRINTF_BUFFER_SIZE]u16
+
 println :: proc (text: []cstring16) {
 	for t in text {
 		ST.ConOut->OutputString(t)
@@ -155,12 +213,54 @@ println :: proc (text: []cstring16) {
 	ST.ConOut->OutputString("\r\n")
 }
 
+println_string :: proc (text: string) {
+	string_to_cstring16(printf_u16_buffer[:], text)
+	println({ cast(cstring16)(&printf_u16_buffer[0]) })
+}
+
+string_to_cstring16 :: proc (buf: []u16, original: string) -> int {
+	l := min(len(buf), 1 + len(original))
+	i: int
+	for i in 0..<l {
+		buf[i] = u16(original[i])
+	}
+	buf[i] = 0
+	return i
+}
+
 @export efi_main :: proc (image_handle: Handle, system_table: ^System_Table) {
-    ST = system_table
-    BS = system_table.Boot_Services
+	ST = system_table
+	BS = system_table.boot_services
 
-    println({"FlatKernel 0.0.1: booting from EFI."})
-    println({"efi: FirmwareVendor: ", cstring16(ST.FirmwareVendor)})
+	println({"efi_boot: Starting from EFI firmware."})
+	println({"efi_boot: FirmwareVendor: ", cstring16(ST.FirmwareVendor)})
 
-    halt_cpu()
+	memory_map_size: u32 = MEMORY_MAP_BUFFER_SIZE
+	memory_map_key: u32
+	descriptor_size: u32
+	descriptor_version: u32
+	result := BS.get_memory_map(&memory_map_size, cast([^]Memory_Descriptor)&memory_map_buffer, &memory_map_key, &descriptor_size, &descriptor_version)
+	if result != .Success {
+		println({ "efi_boot: get_memory_map() failed, cannot continue!" })
+		halt_cpu()
+	}
+	else {
+		println({ "efi_boot: EFI memory map (boot services memory omitted):" })
+	}
+
+	memory_descriptors := cast([^]Memory_Descriptor)(&memory_map_buffer)
+	descriptor_count := memory_map_size/descriptor_size
+
+	for i in 0..<descriptor_count {
+		desc := memory_descriptors[i]
+		if desc.type == Memory_Type.Boot_Services_Code || desc.type == Memory_Type.Boot_Services_Data {
+			continue
+		}
+		text := fmt.bprintf(printf_buffer[:], "efi_boot:    #%d type %v: start real %v virt %v, size 0x%x\000",
+			i, desc.type, desc.physical_start, desc.virtual_start, desc.number_of_pages)
+		utf16.encode_string(printf_u16_buffer[:], text)
+		println({ cast(cstring16)(&printf_u16_buffer[0]) })
+	}
+
+	halt_cpu()
 }

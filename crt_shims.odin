@@ -42,41 +42,43 @@ memcpy :: proc "c" (dst, src: rawptr, count: uint) -> rawptr {
 	return dst
 }
 
-// @(export, link_name="memcpy")
-// memcpy :: proc "c" (dst, src: rawptr, count: uint) -> rawptr {
-//     if count > 0 {
-//         intrinsics.asm(
-//             "rep movsb",
-//             "{rdi},{rsi},{rcx},~{rdi},~{rsi},~{rcx},~{memory}",
-//             dst, src, count,
-//         )
-//     }
-//     return dst
-// }
+@private asm_memcpy_backwards :: asm (dst, src: rawptr, count: uint) [
+	dst = %rdi,
+	src = %rsi,
+	count = %rcx,
+	#clobber %flags,
+	#clobber memory,
+] {
+	std
+	rep
+	movsb
+	cld
+}
 
+@(export, link_name="memmove")
+memmove :: proc "c" (dst, src: rawptr, count: uint) -> rawptr {
+	if count == 0 || dst == src {
+		return dst
+	}
 
-// @(export, link_name="memmove")
-// memmove :: proc "c" (dst, src: rawptr, count: uint) -> rawptr {
-//     if count == 0 || dst == src {
-//         return dst
-//     }
-//     d := uintptr(dst)
-//     s := uintptr(src)
-//     if d < s || d >= s + uintptr(count) {
-//         intrinsics.asm(
-//             "rep movsb",
-//             "{rdi},{rsi},{rcx},~{rdi},~{rsi},~{rcx},~{memory}",
-//             dst, src, count,
-//         )
-//     } else {
-//         // Copy backwards for overlapping regions
-//         intrinsics.asm(
-//             "std; rep movsb; cld",
-//             "{rdi},{rsi},{rcx},~{rdi},~{rsi},~{rcx},~{memory}",
-//             rawptr(d + uintptr(count) - 1),
-//             rawptr(s + uintptr(count) - 1),
-//             count,
-//         )
-//     }
-//     return dst
-// }
+	d := uintptr(dst)
+	s := uintptr(src)
+	if d < s || d >= s + uintptr(count) {
+		// no overlap, copy as usual
+		asm_memcpy(dst, src, count)
+	} else {
+	    // Copy backwards for overlapping regions
+		asm_memcpy_backwards(
+			rawptr(d + uintptr(count) - 1),
+			rawptr(s + uintptr(count) - 1),
+			count)
+	    // intrinsics.asm(
+	    //     "std; rep movsb; cld",
+	    //     "{rdi},{rsi},{rcx},~{rdi},~{rsi},~{rcx},~{memory}",
+	    //     rawptr(d + uintptr(count) - 1),
+	    //     rawptr(s + uintptr(count) - 1),
+	    //     count,
+	    // )
+	}
+	return dst
+}
