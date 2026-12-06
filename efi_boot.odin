@@ -219,43 +219,18 @@ halt_cpu :: proc () -> ! {
 // the basic system information structures passed to us by EFI
 ST: ^System_Table
 BS: ^Boot_Services
-RSDP: rawptr
+XSDP: ^ACPI_XSDP
 
 // buffers to use as scratchpads before we establish allocable memory
 MEMORY_MAP_BUFFER_SIZE :: 16384
 memory_map_buffer: [MEMORY_MAP_BUFFER_SIZE]u8
-PRINTF_BUFFER_SIZE :: 256
-printf_buffer: [PRINTF_BUFFER_SIZE]u8
-printf_u16_buffer: [PRINTF_BUFFER_SIZE]u16
-
-println :: proc (text: []cstring16) {
-	for t in text {
-		ST.ConOut->OutputString(t)
-	}
-	ST.ConOut->OutputString("\r\n")
-}
-
-println_string :: proc (text: string) {
-	string_to_cstring16(printf_u16_buffer[:], text)
-	println({ cast(cstring16)(&printf_u16_buffer[0]) })
-}
-
-string_to_cstring16 :: proc (buf: []u16, original: string) -> int {
-	l := min(len(buf), 1 + len(original))
-	i: int
-	for i in 0..<l {
-		buf[i] = u16(original[i])
-	}
-	buf[i] = 0
-	return i
-}
 
 /*
  Used when an error is detected so serious that we don't know how to continue.
  Prints the message to the console and halts the whole machine.
  */
-panic :: proc (message: cstring16) -> ! {
-	println({ message })
+panic :: proc (message: string) -> ! {
+	printk(message)
 	halt_cpu()
 }
 
@@ -276,7 +251,7 @@ panic :: proc (message: cstring16) -> ! {
 	descriptor_version: u32
 	result := BS.get_memory_map(&memory_map_size, cast([^]Memory_Descriptor)&memory_map_buffer, &memory_map_key, &descriptor_size, &descriptor_version)
 	if result != .Success {
-		panic("efi_boot: get_memory_map() failed, cannot continue!")
+		panic("efi_boot: get_memory_map() failed!")
 	}
 	else {
 		printk("efi_boot: EFI memory map obtained, size=%v, descriptor=%v bytes", memory_map_size, descriptor_size)
@@ -286,7 +261,7 @@ panic :: proc (message: cstring16) -> ! {
 
 	for i in 0..<descriptor_count {
 		desc := (^Memory_Descriptor)(&memory_map_buffer[i*descriptor_size])
-		printk("efi_boot:    #%d type %v: start real %x virt %x, %v pages",
+		printk("efi_boot:    #%d type %-32v: start real %x virt %x, pages %v",
 			i, desc.type, desc.physical_start, desc.virtual_start, desc.number_of_pages)
 	}
 
@@ -296,13 +271,26 @@ panic :: proc (message: cstring16) -> ! {
 		config_table := ST.configuration_tables[i]
 
 		if config_table.vendor_guid == ACPI_20_TABLE_GUID {
-			RSDP = config_table.vendor_table
-			println({ "efi_boot: found the RSDP table"})
+			XSDP = cast(^ACPI_XSDP)(config_table.vendor_table)
+			printk("efi_boot: XSDT table found at %x", XSDP.xsdt_address)
 			break
 		}
 	}
-	if RSDP == nil {
-		panic("efi_boot: could not find the ACPI RSDP table, cannot continue!")
+	if XSDP == nil {
+		panic("efi_boot: can't find the ACPI XSDT table! (old or no ACPI?)")
+	}
+
+	// enumerate XSDT to get the top levels of hardware tree
+	xsdt_table := cast(^ACPI_XSDT)(XSDP.xsdt_address)
+	entry_count := xsdt_get_entry_count(xsdt_table)
+	printk("efi_boot: XSDT: table size %v bytes, signature %v, %v child tables:",
+	 	xsdt_table.hdr.length, xsdt_table.hdr.signature, entry_count)
+	for i in 0..<entry_count {
+		entry := xsdt_get_entry(xsdt_table, u32(i))
+		table_name: [5]u8 = { entry.signature[0], entry.signature[1],
+		 	entry.signature[2], entry.signature[3], 0 }
+		table_name_printable := cstring(&table_name[0])
+		printk("efi_boot:    #%d: %s", i, table_name_printable)
 	}
 
 	// leave EFI environment, now it's only the hardware and us

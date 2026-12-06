@@ -8,7 +8,7 @@ clean:
 	@rm build/*.o
 	@rm build/*.obj
 
-SOURCES=efi_boot.odin crt_shims.odin printk.odin
+SOURCES=efi_boot.odin crt_shims.odin printk.odin acpi_table.odin
 
 build/efi_boot.o: efi_boot.c
 	clang -target x86_64-unknown-windows \
