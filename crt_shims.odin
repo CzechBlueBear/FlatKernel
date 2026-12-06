@@ -67,18 +67,11 @@ memmove :: proc "c" (dst, src: rawptr, count: uint) -> rawptr {
 		// no overlap, copy as usual
 		asm_memcpy(dst, src, count)
 	} else {
-	    // Copy backwards for overlapping regions
+	    // copy backwards for overlapping regions
 		asm_memcpy_backwards(
 			rawptr(d + uintptr(count) - 1),
 			rawptr(s + uintptr(count) - 1),
 			count)
-	    // intrinsics.asm(
-	    //     "std; rep movsb; cld",
-	    //     "{rdi},{rsi},{rcx},~{rdi},~{rsi},~{rcx},~{memory}",
-	    //     rawptr(d + uintptr(count) - 1),
-	    //     rawptr(s + uintptr(count) - 1),
-	    //     count,
-	    // )
 	}
 	return dst
 }

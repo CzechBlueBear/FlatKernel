@@ -8,6 +8,8 @@ clean:
 	@rm build/*.o
 	@rm build/*.obj
 
+SOURCES=efi_boot.odin crt_shims.odin printk.odin
+
 build/efi_boot.o: efi_boot.c
 	clang -target x86_64-unknown-windows \
 		-ffreestanding \
@@ -17,7 +19,7 @@ build/efi_boot.o: efi_boot.c
 		-mno-red-zone \
 		-c efi_boot.c -o build/efi_boot.o
 
-build/FlatKernel.obj: efi_boot.odin crt_shims.odin
+build/FlatKernel.obj: ${SOURCES}
 	odin build . \
 		-target:freestanding_amd64_win64 \
 		-build-mode:obj \

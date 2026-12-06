@@ -9,6 +9,17 @@ _fltused: i32 = 1
 
 Handle :: distinct rawptr
 
+// this is in fact an UUID; normally we would use core:encoding.uuid
+// but that would not compile in freestanding mode
+GUID :: struct {
+	data1: u32,
+	data2: u16,
+	data3: u16,
+	data4: [8]u8
+}
+
+ACPI_20_TABLE_GUID :: GUID { 0x8868e871, 0xe4f1, 0x11d3, {0xbc, 0x22, 0x0, 0x80, 0xc7, 0x3c, 0x88, 0x81} }
+
 Status :: enum u64 {
 	Success = 0,
 	Load_Error = 1,
@@ -83,10 +94,18 @@ System_Table :: struct {
 	StdErr:                  ^Simple_Text_Output_Protocol,
 	RuntimeServices:         rawptr,
 	boot_services:           ^Boot_Services,
-	NumberOfTableEntries:    uint,
-	ConfigurationTable:      rawptr,
+	number_of_table_entries: uint,
+	configuration_tables:    [^]Configuration_Table,
 }
 
+Configuration_Table :: struct {
+	vendor_guid: 		GUID,
+	vendor_table: 		rawptr,
+}
+
+/*
+ Task priorities.
+ */
 TPL :: enum {
 	Application = 4,
 	Callback = 8,
@@ -197,9 +216,12 @@ halt_cpu :: proc () -> ! {
 	}
 }
 
+// the basic system information structures passed to us by EFI
 ST: ^System_Table
 BS: ^Boot_Services
+RSDP: rawptr
 
+// buffers to use as scratchpads before we establish allocable memory
 MEMORY_MAP_BUFFER_SIZE :: 16384
 memory_map_buffer: [MEMORY_MAP_BUFFER_SIZE]u8
 PRINTF_BUFFER_SIZE :: 256
@@ -228,24 +250,36 @@ string_to_cstring16 :: proc (buf: []u16, original: string) -> int {
 	return i
 }
 
+/*
+ Used when an error is detected so serious that we don't know how to continue.
+ Prints the message to the console and halts the whole machine.
+ */
+panic :: proc (message: cstring16) -> ! {
+	println({ message })
+	halt_cpu()
+}
+
 @export efi_main :: proc (image_handle: Handle, system_table: ^System_Table) {
 	ST = system_table
 	BS = system_table.boot_services
 
-	println({"efi_boot: Starting from EFI firmware."})
-	println({"efi_boot: FirmwareVendor: ", cstring16(ST.FirmwareVendor)})
+	// print the first message as soon as we can - confirm we are live
+	printk("efi_boot: Starting from EFI firmware.")
 
+	printk("efi_boot: FirmwareVendor: %v", cstring16(ST.FirmwareVendor))
+
+	// load memory map, and print the most interesting parts
+	// so the operator can check manually if it makes sense
 	memory_map_size: u32 = MEMORY_MAP_BUFFER_SIZE
 	memory_map_key: u32
 	descriptor_size: u32
 	descriptor_version: u32
 	result := BS.get_memory_map(&memory_map_size, cast([^]Memory_Descriptor)&memory_map_buffer, &memory_map_key, &descriptor_size, &descriptor_version)
 	if result != .Success {
-		println({ "efi_boot: get_memory_map() failed, cannot continue!" })
-		halt_cpu()
+		panic("efi_boot: get_memory_map() failed, cannot continue!")
 	}
 	else {
-		println({ "efi_boot: EFI memory map (boot services memory omitted):" })
+		printk("efi_boot: EFI memory map obtained:")
 	}
 
 	memory_descriptors := cast([^]Memory_Descriptor)(&memory_map_buffer)
@@ -256,11 +290,30 @@ string_to_cstring16 :: proc (buf: []u16, original: string) -> int {
 		if desc.type == Memory_Type.Boot_Services_Code || desc.type == Memory_Type.Boot_Services_Data {
 			continue
 		}
-		text := fmt.bprintf(printf_buffer[:], "efi_boot:    #%d type %v: start real %v virt %v, size 0x%x\000",
+		printk("efi_boot:    #%d type %v: start real %v virt %v, size 0x%x",
 			i, desc.type, desc.physical_start, desc.virtual_start, desc.number_of_pages)
-		utf16.encode_string(printf_u16_buffer[:], text)
-		println({ cast(cstring16)(&printf_u16_buffer[0]) })
 	}
 
+	// find the ACPI Root System Description Pointer in the EFI tables
+	printk("efi_boot: scanning %d EFI config tables...", ST.number_of_table_entries)
+	for i in 0..<ST.number_of_table_entries {
+		config_table := ST.configuration_tables[i]
+
+		if config_table.vendor_guid == ACPI_20_TABLE_GUID {
+			RSDP = config_table.vendor_table
+			println({ "efi_boot: found the RSDP table"})
+			break
+		}
+	}
+	if RSDP == nil {
+		panic("efi_boot: could not find the ACPI RSDP table, cannot continue!")
+	}
+
+	// leave EFI environment, now it's only the hardware and us
+	//BS.exit_boot_services()
+
+	// TODO: enter kernel main loop
+
+	// we should not normally reach this but ensure that the machine halts properly if we do
 	halt_cpu()
 }
