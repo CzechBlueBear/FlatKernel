@@ -144,7 +144,7 @@ Memory_Type :: enum {
  */
 Memory_Descriptor :: struct {
 	type: 				Memory_Type,
-	_: 					u32,
+//	_: 					u32,
 	physical_start: 	u64,
 	virtual_start: 		u64,
 	number_of_pages: 	u64,
@@ -279,18 +279,14 @@ panic :: proc (message: cstring16) -> ! {
 		panic("efi_boot: get_memory_map() failed, cannot continue!")
 	}
 	else {
-		printk("efi_boot: EFI memory map obtained:")
+		printk("efi_boot: EFI memory map obtained, size=%v, descriptor=%v bytes", memory_map_size, descriptor_size)
 	}
 
-	memory_descriptors := cast([^]Memory_Descriptor)(&memory_map_buffer)
 	descriptor_count := memory_map_size/descriptor_size
 
 	for i in 0..<descriptor_count {
-		desc := memory_descriptors[i]
-		if desc.type == Memory_Type.Boot_Services_Code || desc.type == Memory_Type.Boot_Services_Data {
-			continue
-		}
-		printk("efi_boot:    #%d type %v: start real %v virt %v, size 0x%x",
+		desc := (^Memory_Descriptor)(&memory_map_buffer[i*descriptor_size])
+		printk("efi_boot:    #%d type %v: start real %x virt %x, %v pages",
 			i, desc.type, desc.physical_start, desc.virtual_start, desc.number_of_pages)
 	}
 
