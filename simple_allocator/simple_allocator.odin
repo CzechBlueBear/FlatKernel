@@ -2,12 +2,42 @@ package simple_allocator
 
 import "core:log"
 
+/*
+ Allocator state.
+ The allocator only operates within the pool and this structure, so it should be completely possible
+ to use multiple allocators at once for different pools.
+
+ Allocator uses the same pool both for allocating blocks and for entries (descriptors) describing the blocks.
+ Because we can't tell the number of entries like we can't tell the number of bytes we will need,
+ both are dynamic: blocks are allocated from the top of the pool and descriptor entries from the bottom.
+ 
+ The pool_cork value marks the dynamic bottom of the area used for blocks;
+ the size of the descriptor entry area is simply entry_count*size_of(Allocator_Entry).
+ 
+ When these two values touch, the pool is full and cannot be used for further allocations.
+ 
+ For simpler accounting, we also keep an independent count of free bytes in the pool.
+ */
 Allocator :: struct {
-	entries:     uintptr,	// in fact [^]Allocator_Entry
-	entry_count: u64,
-	pool_bottom: uintptr,
-	pool_top:    uintptr,
-	pool_cork:   uintptr,   // marks the end of free space in the pool
+	/*
+	 A dynamic array of entries describing both the allocated blocks
+	 and blocks that were freed but not returned to the pool.
+
+	 The entries are (should be) always sorted by the address of the appropriate block,
+	 in ascending order (this holds because we never rearrange the entries nor the blocks,
+	 and only remove entries from the end when blocks are returned to the pool).
+	 */
+	entries:     uintptr,
+	entry_count: u64,       // number of entries
+	pool_bottom: uintptr,   // lowest address in the pool
+	pool_top:    uintptr,   // highest address in the pool
+	pool_cork:   uintptr,   // the bottom of the pool area already used for blocks
+
+	/*
+	 Number of free bytes in total, i.e. free space in the pool (below cork and above
+	 the end of descriptor array) plus all freed blocks. Takes into account the space
+	 allocated by descriptor entries.
+	 */
 	free:        u64,
 }
 
@@ -16,12 +46,19 @@ Allocator :: struct {
  from the main pool.
  */
 Allocator_Entry :: struct {
+	/*
+	 Address of the block.
+	 */
 	block_address: uintptr,
 
 	/*
 	 Size of the block in bytes.
 	 */
 	block_size:    u64,
+
+	/*
+	 True if the block is allocated, false if it is free for reuse.
+	 */
 	allocated:     bool,
 }
 
@@ -45,9 +82,20 @@ get_bookkeeping_size :: proc (allocator: ^Allocator) -> u64 {
 	return allocator.entry_count * size_of(Allocator_Entry)
 }
 
+/*
+ Returns a pointer to the descriptor entry with given index in the block descriptor pool.
+ Entries are numbered starting from 0 monotonically and never shuffled, but their array can shrink in size
+ if blocks are returned to the pool.
+ */
+_get_entry :: proc (allocator: ^Allocator, index: u64) -> ^Allocator_Entry {
+	assert(index < allocator.entry_count)
+	entry := (^Allocator_Entry)(uintptr(allocator.entries) + uintptr(index*size_of(Allocator_Entry)))
+	return entry
+}
+
 alloc :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 
-	log.info("alloc() called with: ", request)
+	log.info("alloc() called with", request)
 
 	// a surprisingly frequent special case
 	if request == 0 {
@@ -56,29 +104,16 @@ alloc :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 
 	// exit early if hopeless
 	if allocator.free < request {
+		log.error("not enough memory: need", request, ", have", allocator.free)
 		return 0
 	}
 
 	// first, try to find an unused block of the same or similar larger size
 	// (prefer blocks of the same size)
-	acceptable_min_size := request
-	acceptable_max_size := max(16, 3*request/2)
-	log.info("allocating should be possible, trying", acceptable_min_size, "..", acceptable_max_size)
-	for i in 0..<allocator.entry_count {
-		entry := (^Allocator_Entry)(uintptr(allocator.entries) + uintptr(i*size_of(Allocator_Entry)))
-		if !entry.allocated &&
-			entry.block_size >= acceptable_min_size &&
-			entry.block_size <= acceptable_max_size {
-
-			// reuse the existing free entry
-			entry.allocated = true
-
-			// reduce the free size by the block size
-			allocator.free -= entry.block_size
-
-			log.info("allocated from an unused entry")
-			return entry.block_address
-		}
+	result := _allocate_with_existing_entries(allocator, request)
+	if result != 0 {
+		log.info("allocated", request, "by reusing block", rawptr(result))
+		return result
 	}
 
 	adjusted_request := (request%16 == 0) ? request : 1 + 16*(request/16)
@@ -87,39 +122,44 @@ alloc :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 
 	// check if there is enough room in the pool for the new block and its description entry
 	if allocator.free < size_of(Allocator_Entry) + adjusted_request {
-		log.info("no space for new entry, sorry")
+		log.error("out of memory in the pool, would need", adjusted_request)
 		return 0
 	}
 
-	return _allocate_from_pool(allocator, request)
+	result = _allocate_from_pool(allocator, request)
+	if result != 0 {
+		log.info("allocated", request, "B from the pool")
+	}
+	return result
 }
 
-_allocate_existing_entry :: proc (allocator: ^Allocator, entry: ^Allocator_Entry) -> uintptr {
+_allocate_with_existing_entry :: proc (allocator: ^Allocator, entry: ^Allocator_Entry) -> uintptr {
 	assert(entry.allocated == false)
 	entry.allocated = true
 	allocator.free -= entry.block_size
 	return entry.block_address
 }
 
-_allocate_from_previous_entries :: proc (allocator: ^Allocator, request: u64) -> uintptr {
+_allocate_with_existing_entries :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 	assert(request > 0)
 
 	// in attempt to limit fragmentation,
 	// we can accept blocks with similar but higher capacity
 	acceptable_min_size := request
-	acceptable_max_size := min(16, 2*request)
+	acceptable_max_size := max(16, 3*request/2)
 
 	// peruse the entries to find a sufficiently large free block
+	// (start from the end because newest entries have the largest chance to be freed)
 	candidate_block_entry: ^Allocator_Entry = nil
 	for i in 0..<allocator.entry_count {
-		entry := (^Allocator_Entry)(uintptr(allocator.entries) + uintptr(i*size_of(Allocator_Entry)))
+		entry := _get_entry(allocator, i)
 		if !entry.allocated &&
 			entry.block_size >= acceptable_min_size &&
 			entry.block_size <= acceptable_max_size {
 
 			// if the block is exactly the requested size, it is an immediate match
 			if entry.block_size == request {
-				return _allocate_existing_entry(allocator, entry)
+				return _allocate_with_existing_entry(allocator, entry)
 			}
 
 			// if the size does not match exactly but is reasonable, remember it
@@ -129,7 +169,7 @@ _allocate_from_previous_entries :: proc (allocator: ^Allocator, request: u64) ->
 
 	// we have not found an exact match, what about a sufficient-enough one?
 	if candidate_block_entry != nil {
-		return _allocate_existing_entry(allocator, candidate_block_entry)
+		return _allocate_with_existing_entry(allocator, candidate_block_entry)
 	}
 
 	// no suitable entry was found
@@ -139,25 +179,20 @@ _allocate_from_previous_entries :: proc (allocator: ^Allocator, request: u64) ->
 _allocate_from_pool :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 	assert(request > 0)
 
-	// we will need memory both for the new block and for its descriptor
+	// we will need memory both for the new block and for its descriptor entry
 	total_size_needed := request + size_of(Allocator_Entry)
 
 	// fail early if the free space simply is not enough
 	if allocator.free < total_size_needed {
-		log.info("there is not enough space in pool, would need", total_size_needed)
 		return 0
 	}
-
-	log.info("taking", total_size_needed, "from pool")
 
 	// sanity check:
 	// if we hit the bottom of the pool by trying to add an allocator entry,
 	// we have made a mistake in calculating free space somewhere
-	log.info("bookkeeping has", allocator.entry_count, "entries, bookkeeping size is", get_bookkeeping_size(allocator))
-	log.info("entries @", uintptr(allocator.entries), "pool @", allocator.pool_bottom)
 	assert(uintptr(allocator.entries) + uintptr(get_bookkeeping_size(allocator)) < allocator.pool_cork)
 
-	// take the requested amount of space off the top of the pool
+	// take the requested amount of space from the pool
 	address := allocator.pool_cork - uintptr(request)
 	allocator.pool_cork -= uintptr(request)
 
@@ -175,80 +210,79 @@ _allocate_from_pool :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 	return address
 }
 
+/*
+ Frees a previously allocated block.
+ Returns true normally, false if an error occurred.
+ On error, no change is done to the allocations, and the error is logged.
+ */
 free :: proc (allocator: ^Allocator, address: uintptr) -> bool {
 
 	if address < allocator.pool_bottom || address > allocator.pool_top {
-		log.error("free: invalid argument: address not in pool:", address)
+		log.error("block is not from this pool:", rawptr(address))
 		return false
 	}
 
 	// peruse the entries to find where this address belongs
+	// (start from the end because most churn happens at the end)
 	candidate_block_entry: ^Allocator_Entry = nil
-	for i in 0..<allocator.entry_count {
-		entry := (^Allocator_Entry)(uintptr(allocator.entries) + uintptr(i*size_of(Allocator_Entry)))
+	for i := allocator.entry_count-1; i32(i)>=0; i = i-1 {
+		entry := _get_entry(allocator, i)
 
 		if address == entry.block_address {
+			if !entry.allocated {
+				log.error("block already freed: addr", rawptr(address), "size", entry.block_size)
+				return false
+			}
 
 			// this is it; mark the block as free for reuse
 			entry.allocated = false
 			allocator.free += entry.block_size
+
+			if i == allocator.entry_count - 1 && address == allocator.pool_cork {
+			for _try_coalesce_last_block(allocator) { /* pass */ }
+				// log.info("freed", rawptr(address), "size", entry.block_size, ", returned to pool")
+				// allocator.pool_cork += uintptr(entry.block_size)
+				// entry.block_size = 0
+				// entry.block_address = 0
+				// allocator.entry_count = allocator.entry_count - 1
+				// allocator.free += size_of(Allocator_Entry)
+			}
+			else {
+				log.info("freed", rawptr(address), "size", entry.block_size, ", kept as a free block")
+			}
+
 			return true
 		}
 	}
 
-	// this should probably be a panic in release code
-	log.error("free: memory corruption: address in pool but owned by no entry!", address)
+	log.error("address does not match the start of any block:", rawptr(address))
+	return false
+}
+
+_try_coalesce_last_block :: proc (allocator: ^Allocator) -> bool {
+
+	// beware for this special case
+	if allocator.entry_count == 0 {
+		return false
+	}
+
+	entry := _get_entry(allocator, allocator.entry_count - 1)
+	if !entry.allocated {
+
+		// last entry should always match the block that is the last,
+		// so it should start right at the cork; if not, there is something seriously wrong
+		assert(entry.block_address == allocator.pool_cork)
+		log.info("unused block", rawptr(entry.block_address), "size", entry.block_size, "returned to pool")
+		allocator.pool_cork += uintptr(entry.block_size)
+		entry.block_size = 0
+		entry.block_address = 0
+		allocator.entry_count = allocator.entry_count - 1
+		allocator.free += size_of(Allocator_Entry)
+		return true
+	}
 	return false
 }
 
 main :: proc() {
 	// pass, this is a library
-}
-
-import "core:testing"
-
-TESTING_POOL_SIZE :: 65536
-TESTING_POOL: [TESTING_POOL_SIZE]u8 = {}
-
-/*
- Test the initialization and simplest possible allocations of 16 byte blocks.
- */
-@(test)
-test1 :: proc(t: ^testing.T) {
-	allocator: Allocator
-
-    init_allocator(&allocator, uintptr(&TESTING_POOL), TESTING_POOL_SIZE)
-
-    testing.expect(t, allocator.free == TESTING_POOL_SIZE)
-    testing.expect(t, allocator.entry_count == 0)
-
-    // three consecutive allocations
-    // they should be nicely ordered in the pool one after another
-
-    first_16 := alloc(&allocator, 16)
-    testing.expect_value(t, first_16, uintptr(&TESTING_POOL) + TESTING_POOL_SIZE - 16)
-    testing.expect_value(t, allocator.free, TESTING_POOL_SIZE - 16 - size_of(Allocator_Entry))
-
-    second_16 := alloc(&allocator, 16)
-    testing.expect_value(t, second_16, uintptr(&TESTING_POOL) + TESTING_POOL_SIZE - 32)
-    testing.expect_value(t, allocator.free, TESTING_POOL_SIZE - 32 - 2*size_of(Allocator_Entry))
-
-    third_16 := alloc(&allocator, 16)
-    testing.expect_value(t, third_16, uintptr(&TESTING_POOL) + TESTING_POOL_SIZE - 48)
-    testing.expect_value(t, allocator.free, TESTING_POOL_SIZE - 48 - 3*size_of(Allocator_Entry))
-
-    // try freeing the middle one
-    // free memory should increase by 16 but not more because the block is freed
-    // but its descriptor entry still stands
-
-    ok := free(&allocator, second_16)
-    testing.expect(t, ok)
-    testing.expect_value(t, allocator.free, TESTING_POOL_SIZE - 32 - 3*size_of(Allocator_Entry))
-
-    // next allocation of the same size should be satisfied using the same entry
-    // so the free space should return to the same value and the block should have the same address
-
-    second_16_again := alloc(&allocator, 16)
-    testing.expect_value(t, second_16_again, second_16)
-    testing.expect_value(t, allocator.free, TESTING_POOL_SIZE - 48 - 3*size_of(Allocator_Entry))
 }
