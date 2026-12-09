@@ -52,14 +52,10 @@ Allocator_Entry :: struct {
 	block_address: uintptr,
 
 	/*
-	 Size of the block in bytes.
+	 Size of the block in bytes; positive if the block is allocated,
+	 negative if it is free.
 	 */
-	block_size:    u64,
-
-	/*
-	 True if the block is allocated, false if it is free for reuse.
-	 */
-	allocated:     bool,
+	block_size:    i64,
 }
 
 init_allocator :: proc (allocator: ^Allocator, pool: uintptr, pool_size: u64) {
@@ -95,7 +91,7 @@ _get_entry :: proc (allocator: ^Allocator, index: u64) -> ^Allocator_Entry {
 
 alloc :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 
-	log.info("alloc() called with", request)
+//	log.info("alloc() called with", request)
 
 	// a surprisingly frequent special case
 	if request == 0 {
@@ -103,40 +99,40 @@ alloc :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 	}
 
 	// exit early if hopeless
-	if allocator.free < request {
-		log.error("not enough memory: need", request, ", have", allocator.free)
-		return 0
-	}
+	// if allocator.free < request {
+	// 	log.error("not enough memory: need", request, ", have", allocator.free)
+	// 	return 0
+	// }
 
 	// first, try to find an unused block of the same or similar larger size
 	// (prefer blocks of the same size)
 	result := _allocate_with_existing_entries(allocator, request)
 	if result != 0 {
-		log.info("allocated", request, "by reusing block", rawptr(result))
+		log.info("allocated", request, "B by reusing block", rawptr(result))
 		return result
 	}
 
 	adjusted_request := (request%16 == 0) ? request : 1 + 16*(request/16)
 	assert(adjusted_request >= request)
-	log.info("no matching entry, allocating from pool, adjusted request", adjusted_request, "free", allocator.free)
+//	log.info("no matching entry, allocating from pool, adjusted request", adjusted_request, "free", allocator.free)
 
 	// check if there is enough room in the pool for the new block and its description entry
-	if allocator.free < size_of(Allocator_Entry) + adjusted_request {
-		log.error("out of memory in the pool, would need", adjusted_request)
-		return 0
-	}
+	// if allocator.free < size_of(Allocator_Entry) + adjusted_request {
+	// 	log.error("out of memory in the pool, would need", adjusted_request)
+	// 	return 0
+	// }
 
 	result = _allocate_from_pool(allocator, request)
 	if result != 0 {
-		log.info("allocated", request, "B from the pool")
+		log.info("allocated", request, "B from the pool,", allocator.free, "free")
 	}
 	return result
 }
 
 _allocate_with_existing_entry :: proc (allocator: ^Allocator, entry: ^Allocator_Entry) -> uintptr {
-	assert(entry.allocated == false)
-	entry.allocated = true
-	allocator.free -= entry.block_size
+	assert(entry.block_size < 0)
+	entry.block_size = -entry.block_size
+	allocator.free -= u64(entry.block_size)
 	return entry.block_address
 }
 
@@ -153,12 +149,12 @@ _allocate_with_existing_entries :: proc (allocator: ^Allocator, request: u64) ->
 	candidate_block_entry: ^Allocator_Entry = nil
 	for i in 0..<allocator.entry_count {
 		entry := _get_entry(allocator, i)
-		if !entry.allocated &&
-			entry.block_size >= acceptable_min_size &&
-			entry.block_size <= acceptable_max_size {
+		if entry.block_size < 0 &&
+			-entry.block_size >= i64(acceptable_min_size) &&
+			-entry.block_size <= i64(acceptable_max_size) {
 
 			// if the block is exactly the requested size, it is an immediate match
-			if entry.block_size == request {
+			if -entry.block_size == i64(request) {
 				return _allocate_with_existing_entry(allocator, entry)
 			}
 
@@ -200,12 +196,12 @@ _allocate_from_pool :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 	entry := (^Allocator_Entry)(uintptr(allocator.entries) + uintptr(size_of(Allocator_Entry)*allocator.entry_count))
 	allocator.entry_count += 1
 	entry.block_address = address
-	entry.block_size = request
-	entry.allocated = true
+	entry.block_size = i64(request)
 
 	// reduce the free space by the size of the new block,
 	// and also by the entry describing the new block
-	allocator.free -= request + size_of(Allocator_Entry)
+	allocator.free -= request
+	allocator.free -= size_of(Allocator_Entry)
 
 	return address
 }
@@ -218,7 +214,7 @@ _allocate_from_pool :: proc (allocator: ^Allocator, request: u64) -> uintptr {
 free :: proc (allocator: ^Allocator, address: uintptr) -> bool {
 
 	if address < allocator.pool_bottom || address > allocator.pool_top {
-		log.error("block is not from this pool:", rawptr(address))
+		log.error("address not from this pool:", rawptr(address))
 		return false
 	}
 
@@ -229,36 +225,42 @@ free :: proc (allocator: ^Allocator, address: uintptr) -> bool {
 		entry := _get_entry(allocator, i)
 
 		if address == entry.block_address {
-			if !entry.allocated {
-				log.error("block already freed: addr", rawptr(address), "size", entry.block_size)
+			if entry.block_size < 0 {
+				log.error("double free: addr", rawptr(address), "size", entry.block_size)
 				return false
 			}
 
-			// this is it; mark the block as free for reuse
-			entry.allocated = false
-			allocator.free += entry.block_size
+			// update free size by block size, but remember that the descriptor entry stays
+			allocator.free += u64(entry.block_size)
 
-			if i == allocator.entry_count - 1 && address == allocator.pool_cork {
-			for _try_coalesce_last_block(allocator) { /* pass */ }
-				// log.info("freed", rawptr(address), "size", entry.block_size, ", returned to pool")
-				// allocator.pool_cork += uintptr(entry.block_size)
-				// entry.block_size = 0
-				// entry.block_address = 0
-				// allocator.entry_count = allocator.entry_count - 1
-				// allocator.free += size_of(Allocator_Entry)
+			// mark the block as free
+			entry.block_size = -entry.block_size
+
+			log.info("freed block", rawptr(address), "size", -entry.block_size, allocator.free, "B free")
+
+			// if this was the last allocated block, return it into pool and try if more could be returned
+			if i == allocator.entry_count - 1 {
+				for _try_coalesce_last_block(allocator) { /* pass */ }
 			}
-			else {
-				log.info("freed", rawptr(address), "size", entry.block_size, ", kept as a free block")
-			}
+
+			// paranoia: catch errors in free size calculations as soon as possible
+			// assert(allocator.free == u64(allocator.entry_count*size_of(Allocator_Entry)) +
+			// 	u64(allocator.pool_top - allocator.pool_bottom))
 
 			return true
 		}
 	}
 
-	log.error("address does not match the start of any block:", rawptr(address))
+	log.error("address is not a block start:", rawptr(address))
 	return false
 }
 
+/*
+ Attempts to return the last freed block to the pool.
+ This is only possible if there is no non-free block at the end.
+ Returns true on success, false on failure.
+ On success, it is useful to call this again to catch all possible coalescences.
+ */
 _try_coalesce_last_block :: proc (allocator: ^Allocator) -> bool {
 
 	// beware for this special case
@@ -267,20 +269,32 @@ _try_coalesce_last_block :: proc (allocator: ^Allocator) -> bool {
 	}
 
 	entry := _get_entry(allocator, allocator.entry_count - 1)
-	if !entry.allocated {
+	if entry.block_size < 0 {
 
 		// last entry should always match the block that is the last,
 		// so it should start right at the cork; if not, there is something seriously wrong
 		assert(entry.block_address == allocator.pool_cork)
-		log.info("unused block", rawptr(entry.block_address), "size", entry.block_size, "returned to pool")
-		allocator.pool_cork += uintptr(entry.block_size)
+		log.info("freed block", rawptr(entry.block_address), "size", -entry.block_size, "B, returned to pool")
+
+		// move the cork to reflect the freed block;
+		// the free counter stays unchanged because the block is already freed
+		allocator.pool_cork += uintptr(-entry.block_size)
+
+		// clear the entry and invalidate it by reducing the array length
 		entry.block_size = 0
 		entry.block_address = 0
-		allocator.entry_count = allocator.entry_count - 1
+		allocator.entry_count -= 1
+
+		// we have freed the entry so add that to the free memory
 		allocator.free += size_of(Allocator_Entry)
 		return true
 	}
 	return false
+}
+
+log_allocator_stats :: proc (allocator: ^Allocator) {
+	log.info("allocator:", allocator.free, "B free,", allocator.pool_top - allocator.pool_cork, "B alloc'd,",
+		allocator.entry_count*size_of(Allocator_Entry), "B overhead")
 }
 
 main :: proc() {
